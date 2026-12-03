@@ -362,7 +362,7 @@ fn pizarra(out: &mut Vec<Prim2>, clase: &Clase, linea: &Linea, i: usize, t: f64)
                 t >= linea.tramos[j].t0 + span * (k as f64) / (n as f64)
             };
             if shown {
-                lines.push(l);
+                lines.push(&l.texto);
             }
         }
     }

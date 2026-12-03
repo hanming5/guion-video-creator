@@ -112,6 +112,12 @@ a person pastes in Instagram, refusing more than 5 hashtags or more than 2 200
 characters before writing anything. Meant for `rotorf-sico`'s
 `publicar.sh`, which still runs its own `caption` (byte-identical on its 20 captions).
 
+[R-0021](requirements/0021-pizarra-anclada.md) (in review) times the
+teacher's board notes in `guion-profesor`: a `pizarra` entry may be a table
+with an anchor phrase of the beat's `say` (`en`) and a key-idea flag
+(`clave`). The class's sidecar gains a `pizarra` array, `{t, texto, clave}`,
+which Akademos plays beside the video. The video itself is unchanged.
+
 [R-0020](requirements/0020-voz-externa.md) (in review) adds an external
 voice: `[voz] externa` names a file with a program guion runs for each block
 (sentences on stdin, a WAV with exact zeros at the cuts back). Its takes are

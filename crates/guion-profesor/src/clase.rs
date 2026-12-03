@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 /// A whole class.
 #[derive(Debug, Clone, Deserialize)]
@@ -104,15 +105,74 @@ pub struct Beat {
     /// Starts a new chapter with this title (the board is wiped).
     #[serde(default)]
     pub capitulo: Option<String>,
-    /// Lines the teacher writes on the board during this beat.
+    /// Lines the teacher writes on the board during this beat: each a plain
+    /// string or a table with an anchor phrase (R-0021 AC1–AC3).
     #[serde(default)]
-    pub pizarra: Vec<String>,
+    pub pizarra: Vec<Nota>,
     /// A simulation run during this beat: the scene's parameters by name.
     #[serde(default)]
     pub demo: Option<BTreeMap<String, f64>>,
     /// A question: the classroom player pauses when the line ends.
     #[serde(default)]
     pub pregunta: Option<Pregunta>,
+}
+
+/// One board note (R-0021). Written either as a plain string — today's form,
+/// written at the beat's start (AC1) — or as a table
+/// `{ texto = "…", en = "frase ancla", clave = true }`, inline or as
+/// `[[beat.pizarra]]` (AC2).
+///
+/// The table rejects unknown keys at load, naming the key (AC3). A custom
+/// [`Deserialize`] instead of `#[serde(untagged)]`: an untagged enum would
+/// swallow that message into "did not match any variant".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nota {
+    /// What the teacher writes.
+    pub texto: String,
+    /// An exact phrase of the beat's `say`; the note is written when the
+    /// phrase starts being spoken (AC4, AC5). `None`: the beat's start.
+    pub en: Option<String>,
+    /// The class's key idea, passed through to the sidecar (AC6).
+    pub clave: bool,
+}
+
+/// The table form of a [`Nota`], strict about its keys (R-0021 AC3).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotaTabla {
+    texto: String,
+    #[serde(default)]
+    en: Option<String>,
+    #[serde(default)]
+    clave: bool,
+}
+
+impl<'de> Deserialize<'de> for Nota {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Nota;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string, or a table with `texto` (and optional `en`, `clave`)")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Nota, E> {
+                Ok(Nota {
+                    texto: s.to_owned(),
+                    en: None,
+                    clave: false,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<Nota, A::Error> {
+                let t = NotaTabla::deserialize(de::value::MapAccessDeserializer::new(m))?;
+                Ok(Nota {
+                    texto: t.texto,
+                    en: t.en,
+                    clave: t.clave,
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -130,6 +190,13 @@ pub enum Error {
     Io(std::io::Error),
     Toml(toml::de::Error),
     Invalid(String),
+    /// A board note's `en` is not a phrase of its beat's `say`
+    /// (R-0021 AC5): `beat` and `nota` are 0-based indices.
+    Ancla {
+        beat: usize,
+        nota: usize,
+        frase: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -138,6 +205,10 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Toml(e) => write!(f, "{e}"),
             Error::Invalid(m) => write!(f, "{m}"),
+            Error::Ancla { beat, nota, frase } => write!(
+                f,
+                "beat[{beat}].pizarra[{nota}].en: {frase:?} is not a phrase of beat[{beat}].say"
+            ),
         }
     }
 }
@@ -223,6 +294,23 @@ fn validate(c: &Clase) -> Result<(), Error> {
                 return Err(invalid(format!(
                     "beat[{i}].demo.{k}: unknown for this scene"
                 )));
+            }
+        }
+        for (k, n) in b.pizarra.iter().enumerate() {
+            match &n.en {
+                Some(f) if f.trim().is_empty() => {
+                    return Err(invalid(format!(
+                        "beat[{i}].pizarra[{k}].en: empty phrase (leave `en` out to write at the beat's start)"
+                    )))
+                }
+                Some(f) if !b.say.contains(f.as_str()) => {
+                    return Err(Error::Ancla {
+                        beat: i,
+                        nota: k,
+                        frase: f.clone(),
+                    })
+                }
+                _ => {}
             }
         }
         if let Some(q) = &b.pregunta {
@@ -336,6 +424,125 @@ mod tests {
     fn a_demo_names_the_scene_parameters() {
         let src = OK.replace("a = 4.0", "th = 4.0");
         assert!(parse(&src).unwrap_err().to_string().contains("demo.a"));
+    }
+
+    /// `OK` plus a second beat whose `say` and board are given.
+    fn with_beat(say: &str, pizarra: &str) -> String {
+        format!("{OK}\n[[beat]]\nsay = \"{say}\"\n{pizarra}\n")
+    }
+
+    #[test]
+    fn r0021_ac2_a_note_is_a_string_or_a_table_inline_or_as_array_of_tables() {
+        let src = with_beat(
+            "Frena a cuatro metros por segundo cada segundo.",
+            r#"pizarra = ["a = 4 m/s²", { texto = "v = v₀ − a·t", en = "cada segundo", clave = true }, { texto = "t" }]"#,
+        );
+        let c = parse(&src).unwrap();
+        assert_eq!(
+            c.beat[1].pizarra,
+            vec![
+                Nota {
+                    texto: "a = 4 m/s²".into(),
+                    en: None,
+                    clave: false
+                },
+                Nota {
+                    texto: "v = v₀ − a·t".into(),
+                    en: Some("cada segundo".into()),
+                    clave: true
+                },
+                Nota {
+                    texto: "t".into(),
+                    en: None,
+                    clave: false
+                },
+            ]
+        );
+        let src = with_beat(
+            "Frena cada segundo.",
+            "[[beat.pizarra]]\ntexto = \"v = v₀ − a·t\"\nen = \"cada segundo\"\n[[beat.pizarra]]\ntexto = \"a = 4 m/s²\"",
+        );
+        let c = parse(&src).unwrap();
+        assert_eq!(c.beat[1].pizarra.len(), 2);
+        assert_eq!(c.beat[1].pizarra[0].en.as_deref(), Some("cada segundo"));
+        assert_eq!(c.beat[1].pizarra[1].texto, "a = 4 m/s²");
+    }
+
+    #[test]
+    fn r0021_ac3_a_misspelled_note_key_fails_at_load_naming_it() {
+        let src = with_beat("Frena.", r#"pizarra = [{ texto = "a", clvae = true }]"#);
+        let e = parse(&src).unwrap_err();
+        assert!(matches!(e, Error::Toml(_)), "{e}");
+        let m = e.to_string();
+        assert!(m.contains("unknown field `clvae`"), "{m}");
+        assert!(m.contains("`texto`, `en`, `clave`"), "{m}");
+        let src = with_beat("Frena.", r#"pizarra = [{ en = "Frena" }]"#);
+        assert!(parse(&src)
+            .unwrap_err()
+            .to_string()
+            .contains("missing field `texto`"));
+    }
+
+    #[test]
+    fn r0021_ac5_an_anchor_not_in_say_names_the_beat_and_the_phrase() {
+        let src = with_beat(
+            "Frena cada segundo.",
+            r#"pizarra = ["x", { texto = "v", en = "cada minuto" }]"#,
+        );
+        let e = parse(&src).unwrap_err();
+        match &e {
+            Error::Ancla { beat, nota, frase } => {
+                assert_eq!((*beat, *nota, frase.as_str()), (1, 1, "cada minuto"))
+            }
+            other => panic!("expected Error::Ancla, got {other:?}"),
+        }
+        assert_eq!(
+            e.to_string(),
+            "beat[1].pizarra[1].en: \"cada minuto\" is not a phrase of beat[1].say"
+        );
+        // exact: case matters, and an empty phrase anchors nothing
+        let src = with_beat(
+            "Frena cada segundo.",
+            r#"pizarra = [{ texto = "v", en = "Cada" }]"#,
+        );
+        assert!(matches!(
+            parse(&src),
+            Err(Error::Ancla {
+                beat: 1,
+                nota: 0,
+                ..
+            })
+        ));
+        let src = with_beat("Frena.", r#"pizarra = [{ texto = "v", en = " " }]"#);
+        assert!(parse(&src)
+            .unwrap_err()
+            .to_string()
+            .contains("beat[1].pizarra[0].en: empty phrase"));
+    }
+
+    #[test]
+    fn r0021_ac8_the_existing_classes_load_unchanged() {
+        for src in [
+            include_str!("../clases/canon.toml"),
+            include_str!("../clases/frenado.toml"),
+            include_str!("../clases/jefe.toml"),
+            include_str!("../clases/plano.toml"),
+        ] {
+            let c = parse(src).unwrap();
+            let raw: toml::Value = toml::from_str(src).unwrap();
+            let beats = raw["beat"].as_array().unwrap();
+            assert_eq!(beats.len(), c.beat.len());
+            for (b, r) in c.beat.iter().zip(beats) {
+                let want: Vec<&str> = r
+                    .get("pizarra")
+                    .and_then(|p| p.as_array())
+                    .map(|a| a.iter().map(|x| x.as_str().unwrap()).collect())
+                    .unwrap_or_default();
+                let got: Vec<&str> = b.pizarra.iter().map(|n| n.texto.as_str()).collect();
+                assert_eq!(got, want);
+                assert!(b.pizarra.iter().all(|n| n.en.is_none() && !n.clave));
+            }
+        }
     }
 
     #[test]
