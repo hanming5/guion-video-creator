@@ -67,3 +67,11 @@ guion-estudio = { path = "crates/guion-estudio" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+
+# motoreel toma garust por git rev (su R-0024), y aquí, igual que
+# `mecanica`, se toma por ruta. Para Cargo son dos paquetes distintos: los
+# `Motor`/`Point` que devuelve motoreel no casan con los de `../garust` y
+# guion-assemble deja de compilar (E0308). El parche hace que la copia por
+# git de motoreel también resuelva al repo hermano, así queda un solo garust.
+[patch."https://github.com/westerngazoo/garust"]
+garust = { path = "../garust" }
